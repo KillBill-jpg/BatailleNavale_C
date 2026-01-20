@@ -1,0 +1,460 @@
+/* bataille_navale_8x8.c
+  Version Finale du Projet Académique :
+  - Grille : 8x8 (N=8)
+  - Bateaux : 3 (tailles 4, 3, 2)
+  - Règle : Coulé au premier tir
+  - Implémentation : Sauvegarde/Reprise (savegame.dat)
+  - Robustesse : Gestion du buffer d'entrée (flush_stdin)
+  
+  Compile (C99): gcc -std=c99 bataille_navale_8x8.c -o bataille
+*/
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+// **************************************************
+// 1. CONSTANTES ADAPTÉES
+// **************************************************
+#define N 8                      // Nouvelle taille de la grille (8x8)
+#define MAX_SHIPS 3                // Nouveau nombre de bateaux
+#define MAX_SHIP_SIZE 4          // Nouvelle taille maximale du bateau
+
+const int SHIP_SIZES[MAX_SHIPS] = {4,3,2}; 
+
+/* Cell values (stored in matrices):
+  0 -> EMPTY / UNKNOWN
+  1 -> SHIP (intact)
+  2 -> HIT / SUNK
+  3 -> MISS
+*/
+
+// **************************************************
+// 2. STRUCTURES ADAPTÉES
+// **************************************************
+typedef struct {
+  int size;
+  int cells_row[MAX_SHIP_SIZE];  
+  int cells_col[MAX_SHIP_SIZE];
+  int placed; /* 0 ou 1 */
+  int hits;   /* Conservé mais non utilisé pour la décision de 'coulé' */
+  int mode;   /* Ajout pour stocker le mode de jeu (1=PvP, 2=PvCPU) lors de la sauvegarde */
+} Ship;
+
+typedef struct {
+  int board[N][N];
+  int view[N][N];
+  Ship ships[MAX_SHIPS]; 
+} Player;
+
+/* prototypes */
+void clear_screen(void);
+void flush_stdin(void);
+int read_int(void);
+void init_player(Player *p);
+int can_place(Player *p, int r, int c, int dir, int size);
+void place_ship(Player *p, int idx, int r, int c, int dir);
+void random_place_all(Player *p);
+void manual_place(Player *p);
+void print_board(const int mat[N][N]);
+int ship_at(Player *p, int r, int c);
+void sink_ship(Player *p, int idx);
+int all_sunk(Player *p);
+int process_shot(Player *attacker, Player *defender, int r, int c);
+void ai_choose_shot(Player *ai_view, int *out_r, int *out_c);
+void game_loop(Player *p1, Player *p2, int mode);
+void save_game(Player *p1, Player *p2, int mode); // Ajout du mode
+int load_game(Player *p1, Player *p2, int *loaded_mode); // Ajout du mode
+
+/* utils */
+void clear_screen(void) {
+#ifdef _WIN32
+  system("cls");
+#else
+  system("clear");
+#endif
+}
+
+void flush_stdin(void) {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF);
+}
+
+int read_int(void) {
+  char buf[64];
+  if (!fgets(buf, sizeof(buf), stdin)) return -1;
+  return (int)strtol(buf, NULL, 10);
+}
+
+void init_player(Player *p) {
+  memset(p->board, 0, sizeof(p->board));
+  memset(p->view, 0, sizeof(p->view));
+  for (int i=0;i<MAX_SHIPS;i++) {
+    p->ships[i].size = SHIP_SIZES[i];
+    p->ships[i].placed = 0;
+    p->ships[i].hits = 0;
+    // Initialisation des coordonnées à la nouvelle taille maximale (4)
+    for (int j=0;j<MAX_SHIP_SIZE;j++) { 
+      p->ships[i].cells_row[j] = -1; 
+      p->ships[i].cells_col[j] = -1; 
+    }
+  }
+}
+
+int can_place(Player *p, int r, int c, int dir, int size) {
+  if (dir==0) { /* horizontal to right */
+    if (c + size > N) return 0;
+    for (int i=0;i<size;i++) if (p->board[r][c+i] != 0) return 0;
+  } else { /* vertical down */
+    if (r + size > N) return 0;
+    for (int i=0;i<size;i++) if (p->board[r+i][c] != 0) return 0;
+  }
+  return 1;
+}
+
+void place_ship(Player *p, int idx, int r, int c, int dir) {
+  int size = p->ships[idx].size;
+  p->ships[idx].placed = 1;
+  p->ships[idx].hits = 0;
+  if (dir==0) {
+    for (int i=0;i<size;i++) {
+      p->board[r][c+i] = 1;
+      p->ships[idx].cells_row[i] = r;
+      p->ships[idx].cells_col[i] = c+i;
+    }
+  } else {
+    for (int i=0;i<size;i++) {
+      p->board[r+i][c] = 1;
+      p->ships[idx].cells_row[i] = r+i;
+      p->ships[idx].cells_col[i] = c;
+    }
+  }
+}
+
+void random_place_all(Player *p) {
+  for (int i=0;i<MAX_SHIPS;i++) {
+    int tries=0;
+    while (!p->ships[i].placed && tries<1000) {
+      int dir = rand()%2;
+      int r = rand()%N;
+      int c = rand()%N;
+      if (can_place(p,r,c,dir,p->ships[i].size)) place_ship(p,i,r,c,dir);
+      tries++;
+    }
+    if (!p->ships[i].placed) { /* fallback: linear placement */
+      for (int rr=0; rr<N && !p->ships[i].placed; rr++) {
+        for (int cc=0; cc<N && !p->ships[i].placed; cc++) {
+          if (can_place(p,rr,cc,0,p->ships[i].size)) place_ship(p,i,rr,cc,0);
+          else if (can_place(p,rr,cc,1,p->ships[i].size)) place_ship(p,i,rr,cc,1);
+        }
+      }
+    }
+  }
+}
+
+void manual_place(Player *p) {
+  clear_screen();
+  printf("Placement manuel des bateaux (grille 0..%d). Entrez ligne puis colonne.\n", N-1);
+  for (int i=0;i<MAX_SHIPS;i++) {
+    int size = p->ships[i].size;
+    int placed = 0;
+    while (!placed) {
+      printf("Grille actuelle (symboles):\n");
+      print_board(p->board);
+      printf("Placer bateau taille %d\n", size);
+      printf("Entrez ligne (0-%d): ", N-1); int r = read_int();
+      printf("Entrez colonne (0-%d): ", N-1); int c = read_int();
+      printf("Direction 0=horizontal, 1=vertical: "); int dir = read_int();
+      
+      flush_stdin(); 
+
+      if (r<0||r>=N||c<0||c>=N|| (dir!=0 && dir!=1)) { printf("Coordonnees invalides. Reessayer.\n"); continue; }
+      if (!can_place(p,r,c,dir,size)) { printf("Impossible de placer ici (chevauchement ou hors grille). Reessayer.\n"); continue; }
+      place_ship(p,i,r,c,dir);
+      placed = 1;
+      clear_screen();
+    }
+  }
+}
+
+void print_board(const int mat[N][N]) {
+  printf("   ");
+  for (int c=0;c<N;c++) printf(" %d", c);
+  printf("\n");
+  for (int r=0;r<N;r++) {
+    printf("%2d ", r);
+    for (int c=0;c<N;c++) {
+      char symbol = '?';
+
+      switch (mat[r][c]) {
+        case 0: 
+          symbol = '~'; 
+          break;
+        case 1: 
+          symbol = '#'; 
+          break;
+        case 2: 
+          symbol = 'X'; 
+          break;
+        case 3: 
+          symbol = 'O'; 
+          break;
+      }
+      printf(" %c", symbol); 
+    }
+    printf("\n");
+  }
+}
+
+int ship_at(Player *p, int r, int c) {
+  for (int i=0;i<MAX_SHIPS;i++) {
+    for (int j=0;j<p->ships[i].size;j++) { 
+      if (p->ships[i].cells_row[j]==r && p->ships[i].cells_col[j]==c) return i;
+    }
+  }
+  return -1;
+}
+
+void sink_ship(Player *p, int idx) {
+  /* mark all ship cells as HIT (value 2) if not already */
+  for (int j=0;j<p->ships[idx].size;j++) {
+    int r = p->ships[idx].cells_row[j];
+    int c = p->ships[idx].cells_col[j];
+    if (p->board[r][c] != 2) p->board[r][c] = 2;
+  }
+}
+
+int all_sunk(Player *p) {
+  for (int i=0;i<MAX_SHIPS;i++) if (p->ships[i].hits < p->ships[i].size) return 0;
+  return 1;
+}
+
+// LOGIQUE CLÉ : Coulé au Premier Tir
+int process_shot(Player *attacker, Player *defender, int r, int c) {
+    if (r<0||r>=N||c<0||c>=N) return -1; /* invalid */
+    if (attacker->view[r][c]==2 || attacker->view[r][c]==3) return -2; /* already targeted */
+
+    if (defender->board[r][c]==1) {
+        /* hit */
+        defender->board[r][c] = 2; 
+        attacker->view[r][c] = 2;
+        int idx = ship_at(defender, r, c);
+        
+        if (idx>=0) {
+            // RÈGLE : COULÉ AU PREMIER TIR
+            defender->ships[idx].hits = defender->ships[idx].size; 
+            
+            /* ship sunk */
+            sink_ship(defender, idx);
+
+            /* Marque toutes les cellules du bateau coulé sur la vue de l'attaquant */
+            for (int j=0;j<defender->ships[idx].size;j++) {
+                int rr = defender->ships[idx].cells_row[j];
+                int cc = defender->ships[idx].cells_col[j];
+                attacker->view[rr][cc] = 2;
+            }
+            return 2; /* sunk */
+        }
+        return 2; /* sunk (fallback) */
+    } else {
+        /* miss */
+        if (defender->board[r][c] == 0) defender->board[r][c] = 3; 
+        attacker->view[r][c] = 3; 
+        return 0; /* miss */
+    }
+}
+
+
+void ai_choose_shot(Player *ai_view, int *out_r, int *out_c) {
+  // IA simple: tir aléatoire
+  int tries=0;
+  while (tries<10000) {
+    int r = rand()%N;
+    int c = rand()%N;
+    if (ai_view->view[r][c] == 0) { *out_r = r; *out_c = c; return; }
+    tries++;
+  }
+  /* fallback linear search */
+  for (int r=0;r<N;r++) for (int c=0;c<N;c++) if (ai_view->view[r][c]==0) { *out_r=r; *out_c=c; return; }
+  *out_r = 0; *out_c = 0;
+}
+
+// **************************************************
+// FONCTIONS DE GESTION DE FICHIER (Sauvegarde/Chargement)
+// **************************************************
+
+// Sauvegarde : Écrit les structures Player p1 et p2 + le mode de jeu dans un fichier binaire
+void save_game(Player *p1, Player *p2, int mode) {
+    FILE *f = fopen("savegame.dat", "wb");
+    if (f == NULL) {
+        perror("Erreur: Impossible d'ouvrir le fichier de sauvegarde");
+        return;
+    }
+    // Stocker le mode de jeu en premier
+    fwrite(&mode, sizeof(int), 1, f);
+    // Sauvegarder les structures Player en un seul bloc binaire
+    fwrite(p1, sizeof(Player), 1, f);
+    fwrite(p2, sizeof(Player), 1, f);
+    fclose(f);
+    printf("Partie sauvegardee avec succes dans 'savegame.dat'.\n");
+}
+
+// Chargement : Lit les structures Player + le mode depuis le fichier binaire
+int load_game(Player *p1, Player *p2, int *loaded_mode) {
+    FILE *f = fopen("savegame.dat", "rb");
+    if (f == NULL) {
+        printf("Aucune partie sauvegardee trouvee.\n");
+        return 0; // Échec du chargement
+    }
+    
+    // Lire le mode de jeu
+    fread(loaded_mode, sizeof(int), 1, f);
+
+    size_t read_p1 = fread(p1, sizeof(Player), 1, f);
+    size_t read_p2 = fread(p2, sizeof(Player), 1, f);
+    fclose(f);
+    
+    // Vérifier si la lecture a réussi
+    if (read_p1 != 1 || read_p2 != 1) {
+        printf("Erreur lors de la lecture du fichier de sauvegarde (fichier corrompu).\n");
+        return 0; 
+    }
+    
+    printf("Partie chargee avec succes.\n");
+    return 1; // Succès du chargement
+}
+
+/* main game loop for two players (mode: 1=PvP, 2=PvCPU) */
+void game_loop(Player *p1, Player *p2, int mode) {
+  int current = 1; /* 1 or 2 */
+  int running = 1;
+  while (running) {
+    clear_screen();
+    Player *cur = (current==1)?p1:p2;
+    Player *opp = (current==1)?p2:p1;
+    printf("Tour du joueur %d\n", current);
+
+    // CORRECTION DE L'AFFICHAGE EN MODE PVCPU
+    if (mode == 2 && current == 2) {
+        printf("Grille de vos bateaux (pendant le tour de l'IA):\n");
+        print_board(p1->board); 
+        printf("\nAttente du tir de l'ordinateur...\n");
+    } else {
+        printf("Votre propre grille (symboles):\n");
+        print_board(cur->board);
+        printf("\nCe que vous avez marque sur l'adversaire (view):\n");
+        print_board(cur->view);
+    }
+    
+    if (mode==2 && current==2) {
+      /* AI turn (player 2 = AI) */
+      int r,c; 
+      ai_choose_shot(p2, &r, &c);
+      printf("Ordinateur tire en %d,%d\n", r, c);
+      int res = process_shot(p2, p1, r, c); 
+      if (res==2) printf("Ordinateur a coule un bateau!\n");
+      else if (res==1) printf("Ordinateur a touche!\n");
+      else if (res==0 || res == -2) printf("Ordinateur a rate.\n"); 
+      if (all_sunk(p1)) { printf("\nOrdinateur gagne!\n"); break; }
+      current = 1;
+      printf("Appuyez sur Entree pour continuer..."); 
+      getchar();
+      continue;
+    }
+
+    // Tour du joueur humain
+    printf("Options: 1) Tirer  2) Quitter  3) Sauvegarder et Quitter\nChoix: "); // AJOUT OPTION 3
+    int opt = read_int();
+    flush_stdin();
+    
+    if (opt==2) { printf("Quitter...\n"); break; }
+    else if (opt==3) { // Sauvegarder et Quitter
+        save_game(p1, p2, mode); // Sauvegarde
+        break; 
+    }
+    else if (opt==1) {
+      int r, c, res;
+      do {
+          printf("Entrez ligne cible (0-%d): ", N-1); r = read_int(); flush_stdin();
+          printf("Entrez colonne cible (0-%d): ", N-1); c = read_int(); flush_stdin();
+          res = process_shot(cur, opp, r, c);
+          
+          if (res==-1) { printf("Coordonnees invalides.\n"); }
+          if (res==-2) { printf("Case deja ciblee. Reessayer.\n"); }
+      } while(res == -1 || res == -2);
+
+
+      if (res==2) printf("Vous avez coule un bateau!\n");
+      else if (res==1) printf("Touché!\n");
+      else if (res==0) printf("A l'eau (rate).\n");
+      
+      if (all_sunk(opp)) { printf("\nJoueur %d gagne!\n", current); break; }
+      
+      /* switch player */
+      current = (current==1)?2:1;
+      printf("Appuyez sur Entree pour continuer..."); 
+      getchar();
+    } else {
+      printf("Option invalide.\n"); 
+      getchar();
+    }
+  }
+}
+
+int main(void) {
+  srand((unsigned)time(NULL));
+  Player p1, p2;
+  int choice;
+  int loaded_mode;
+
+  while (1) {
+    clear_screen();
+    printf("=== Bataille Navale (8x8) - Projet Final ===\n");
+    printf("1) Nouvelle partie PvP\n");
+    printf("2) Nouvelle partie PvCPU\n");
+    printf("3) Charger partie\n"); // NOUVELLE OPTION
+    printf("4) Quitter\n"); 
+    printf("Choix: ");
+    choice = read_int();
+    flush_stdin(); 
+    
+    if (choice==4) break;
+    
+    if (choice==3) { // Charger Partie
+        if (load_game(&p1, &p2, &loaded_mode)) { // Tente de charger, et récupère le mode
+            game_loop(&p1, &p2, loaded_mode); // Lance la partie dans le mode chargé
+        }
+        printf("Appuyez sur Entree pour revenir au menu...\n"); 
+        getchar();
+        continue;
+    }
+
+    if (choice!=1 && choice!=2) { printf("Choix invalide. Appuyez sur Entree...\n"); getchar(); continue; }
+
+    init_player(&p1); init_player(&p2); // Initialisation pour une nouvelle partie
+
+    if (choice==1) { /* PvP */
+      printf("Joueur 1: placement manuel(1) ou aleatoire(2)? "); int m1 = read_int(); flush_stdin();
+      if (m1==1) manual_place(&p1); else random_place_all(&p1);
+      
+      printf("Joueur 2: placement manuel(1) ou aleatoire(2)? "); int m2 = read_int(); flush_stdin();
+      if (m2==1) manual_place(&p2); else random_place_all(&p2);
+      
+      game_loop(&p1,&p2,1);
+    } else {
+      /* PvCPU */
+      printf("Vous: placement manuel(1) ou aleatoire(2)? "); int m1 = read_int(); flush_stdin();
+      if (m1==1) manual_place(&p1); else random_place_all(&p1);
+      
+      random_place_all(&p2); 
+      game_loop(&p1,&p2,2);
+    }
+
+    printf("Partie terminee. Appuyez sur Entree pour revenir au menu...\n"); 
+    getchar();
+  }
+
+  printf("Merci d'avoir joue.\n");
+  return 0;
+}
